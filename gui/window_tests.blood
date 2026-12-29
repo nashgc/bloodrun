@@ -1,0 +1,65 @@
+namespace bloodrun.window
+
+priv fn sample(n: u64) -> State {
+    let items: Vec<bloodrun.Item> = []
+    for i in 0..n {
+        items.push(bloodrun.Item {
+            name: "item${i + 100}",
+            kind: if i % 2 == 0 { .Service } else { .Cron },
+            origin: if i == 0 { .Mine } else { .System },
+            enabled: true, state: "running", command: "/bin/item", file: "", about: "", off: "",
+        })
+    }
+    State.new(move items)
+}
+
+test "moving keeps the selection on screen" {
+    let s = sample(50)
+    s.move_by(12, 10)
+    assert s.selected == 12
+    assert s.first == 3
+    s.move_by(1_000_000, 10)
+    assert s.selected == 49
+    assert s.first == 40
+    s.move_by(-1_000_000, 10)
+    assert s.selected == 0
+    assert s.first == 0
+}
+
+test "scrolling stops at both ends" {
+    let s = sample(50)
+    s.scroll_by(-3, 10)
+    assert s.first == 0
+    s.scroll_by(500, 10)
+    assert s.first == 40
+}
+
+test "clicks and typing drive the window" {
+    let s = sample(20)
+    let w = ui.Scene.open<Msg>(4096, 1100.0, 760.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let head = ui.key("root").child("table").child("head")
+    w.input_with(mut s, .Activate { id: head.child("Name") }, draw, update)
+    assert s.query.sort == .Name
+    assert !s.query.desc
+    w.input_with(mut s, .Activate { id: head.child("Name") }, draw, update)
+    assert s.query.desc
+    w.input_with(mut s, .Key { key: .Down }, draw, update)
+    assert s.selected == 1
+    w.input_with(mut s, .Wheel { x: 300.0, y: 400.0, dy: 40.0 }, draw, update)
+    assert s.first == 3
+    w.input_with(mut s, .Wheel { x: 300.0, y: 400.0, dy: -40.0 }, draw, update)
+    assert s.first == 0
+    w.input_with(mut s, .Key { key: .Char { ch: 'f' }, mods: ui.Mods { cmd: true } }, draw, update)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Commit { text: "item105" }, draw, update)
+    assert s.query.text == "item105"
+    assert s.rows.len() == 1
+    w.input_with(mut s, .Key { key: .Escape }, draw, update)
+    let cmds = ui.Cmds.new<Msg>()
+    let cmds2 = update(mut s, .Kind(5), move cmds)
+    assert s.rows.len() == 10
+    let _ = update(mut s, .Scope(1), move cmds2)
+    assert s.rows.len() == 0
+}

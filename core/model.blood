@@ -1,0 +1,139 @@
+/// Autostart entries and the pure operations on them: search, filter, sort.
+namespace bloodrun
+
+@derive(Copy, Eq)
+pub enum Kind { Program, Service, UserService, Timer, Cron, Docker }
+
+pub const KIND_COUNT: u64 = 6
+
+pub fn Kind.label(k: Kind) -> str {
+    match k {
+        .Program => "app",
+        .Service => "service",
+        .UserService => "user service",
+        .Timer => "timer",
+        .Cron => "cron",
+        .Docker => "docker",
+    }
+}
+
+pub fn Kind.at(i: u64) -> Kind {
+    match i {
+        0 => .Program,
+        1 => .Service,
+        2 => .UserService,
+        3 => .Timer,
+        4 => .Cron,
+        _ => .Docker,
+    }
+}
+
+/// Where an entry comes from, as far as the package database can tell.
+@derive(Copy, Eq)
+pub enum Origin {
+    /// Added by the user after the system install.
+    Mine
+    /// Part of the original system install.
+    System
+    /// From a package, but this distro does not record what the installer put there.
+    Package
+    /// No package database was found.
+    Unknown
+}
+
+pub fn Origin.label(o: Origin) -> str {
+    match o {
+        .Mine => "mine",
+        .System => "system",
+        .Package => "package",
+        .Unknown => "unknown",
+    }
+}
+
+pub struct Item {
+    pub name: str,
+    pub kind: Kind,
+    pub origin: Origin,
+    pub enabled: bool,
+    pub state: str,
+    pub command: str,
+    pub file: str,
+    pub about: str,
+    /// How to turn the entry off; shown, never executed.
+    pub off: str,
+}
+
+@derive(Copy, Eq)
+pub enum Column { Name, Kind, Origin, Enabled, State, Command }
+
+pub fn Item.enabled_label(it: Item) -> str {
+    if it.enabled { "yes" } else { "no" }
+}
+
+pub fn Item.cell(it: Item, col: Column) -> str {
+    match col {
+        .Name => it.name.clone(),
+        .Kind => it.kind.label(),
+        .Origin => it.origin.label(),
+        .Enabled => it.enabled_label(),
+        .State => it.state.clone(),
+        .Command => it.command.clone(),
+    }
+}
+
+/// Lower-cases Latin and Russian letters, enough for search and ordering here.
+pub fn fold(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        let low: u32 = if c >= 65 && c <= 90 {
+            c + 32
+        } else if c >= 0x410 && c <= 0x42F {
+            c + 32
+        } else if c == 0x401 {
+            0x451
+        } else {
+            c
+        }
+        std.text.push_scalar(mut out, low)
+    }
+    out
+}
+
+pub struct Query {
+    pub text: str = "",
+    pub only_mine: bool = false,
+    pub kind: Option<Kind> = .None,
+    pub sort: Column = .Origin,
+    pub desc: bool = false,
+}
+
+pub fn Query.accepts(q: Query, it: Item) -> bool {
+    if q.only_mine && it.origin != .Mine { return false }
+    if q.kind is .Some(k) && k != it.kind { return false }
+    let needle = fold(q.text.trim())
+    if needle.is_empty() { return true }
+    fold(it.name).contains(needle) || fold(it.command).contains(needle) || fold(it.about).contains(needle)
+}
+
+struct Keyed { index: u64, key: str, name: str }
+
+/// Indices into `items` that match `q`, in display order.
+pub fn select(items: Vec<Item>, q: Query) -> Vec<u64> {
+    let rows: Vec<Keyed> = []
+    for i in 0..items.len() {
+        if q.accepts(items[i]) {
+            rows.push(Keyed { index: i, key: fold(items[i].cell(q.sort)), name: fold(items[i].name) })
+        }
+    }
+    let desc = q.desc
+    rows.sort_by { a, b =>
+        let by_key = if desc { b.key.cmp(a.key) } else { a.key.cmp(b.key) }
+        match by_key {
+            .Equal => a.name.cmp(b.name),
+            o => o,
+        }
+    }
+    let out: Vec<u64> = []
+    for r in rows { out.push(r.index) }
+    out
+}

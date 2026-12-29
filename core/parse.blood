@@ -1,0 +1,285 @@
+/// Pure parsers for the text that `collect` reads from system tools.
+namespace bloodrun
+
+/// Which package owns a file, and which packages came with the original install.
+pub struct Packages {
+    pub owners: Map<str, str>,
+    pub initial: Set<str>,
+}
+
+pub fn Packages.empty() -> Packages { Packages { owners: Map.new(), initial: Set.new() } }
+
+priv fn after(s: str, sep: str) -> str { (try s.split_once(sep)).ok().map({ move p => p.after.clone() }) ?? "" }
+
+priv fn before(s: str, sep: str) -> str { (try s.split_once(sep)).ok().map({ move p => p.before.clone() }) ?? s.clone() }
+
+/// `/lib` and `/usr/lib` are the same folder on merged systems.
+priv fn canonical(path: str) -> str {
+    if path.starts_with("/usr/lib/") { path[4..path.len()].clone() } else { path.clone() }
+}
+
+/// `owners` lines look like `/var/lib/dpkg/info/nginx.list:/lib/systemd/system/nginx.service`.
+pub fn Packages.parse(owners: str, initial: str) -> Packages {
+    let o = Packages.empty()
+    for line in owners.lines() {
+        let list = before(line, ".list:")
+        let path = after(line, ".list:")
+        if !path.is_empty() {
+            let pkg = before(base(list), ":")
+            o.owners.insert(canonical(path), pkg)
+        }
+    }
+    for line in initial.lines() {
+        if !line.trim().is_empty() { let _ = o.initial.insert(line.trim()) }
+    }
+    o
+}
+
+/// Where the file at `path` comes from.
+pub fn Packages.origin(o: Packages, path: str) -> Origin {
+    if o.owners.len() == 0 { return .Unknown }
+    if path.is_empty() || path.starts_with("/run/") { return .System }
+    match o.owners.lookup(canonical(path)) {
+        .None => .Mine,
+        .Some(pkg) => if o.initial.len() == 0 {
+            .Package
+        } else if o.initial.contains(pkg) || pkg.starts_with("ubuntu-") {
+            .System
+        } else {
+            .Mine
+        },
+    }
+}
+
+/// `ExecStart={ path=/a ; argv[]=/a -b ; ignore_errors=no ; ... }` to `/a -b`.
+pub fn exec_command(raw: str) -> str { before(after(raw, "argv[]="), " ; ").trim() }
+
+pub fn unit_state(active: str, sub: str) -> str {
+    match active {
+        "failed" => "failed",
+        "activating" => "starting",
+        "active" => match sub {
+            "running" => "running",
+            "waiting" => "waiting",
+            "exited" => "done",
+            _ => "active",
+        },
+        _ => "not running",
+    }
+}
+
+/// Blocks of `systemctl show`, separated by blank lines.
+pub fn parse_units(text: str, user: bool, packages: Packages) -> Vec<Item> {
+    let out: Vec<Item> = []
+    for block in text.split("\n\n") {
+        let f: Map<str, str> = Map.new()
+        for line in block.lines() {
+            let key = before(line, "=")
+            if !f.contains(key) { f.insert(key, after(line, "=")) }
+        }
+        let id = f.lookup("Id") ?? ""
+        if id.is_empty() { continue }
+        let source = f.lookup("SourcePath") ?? ""
+        let fragment = f.lookup("FragmentPath") ?? ""
+        let file = if source.is_empty() { fragment } else { source }
+        let kind: Kind = if id.ends_with(".timer") { .Timer } else if user { .UserService } else { .Service }
+        let name = if id.ends_with(".service") { id[0..id.len() - 8].clone() } else { id.clone() }
+        let off = if user { "systemctl --user disable --now $id" } else { "sudo systemctl disable --now $id" }
+        out.push(Item {
+            name,
+            kind,
+            origin: packages.origin(file),
+            enabled: true,
+            state: unit_state(f.lookup("ActiveState") ?? "", f.lookup("SubState") ?? ""),
+            command: exec_command(f.lookup("ExecStart") ?? ""),
+            file,
+            about: f.lookup("Description") ?? "",
+            off,
+        })
+    }
+    out
+}
+
+struct Section { path: str, body: str }
+
+/// Splits text on `@@FILE path` marker lines.
+priv fn sections(text: str) -> Vec<Section> {
+    let out: Vec<Section> = []
+    for part in text.split("@@FILE ") {
+        let path = before(part, "\n").trim()
+        if !path.is_empty() { out.push(Section { path, body: after(part, "\n") }) }
+    }
+    out
+}
+
+priv fn base(path: str) -> str { (try std.path.file_name(path)).ok() ?? path.clone() }
+
+priv fn list_has(list: str, want: str) -> bool {
+    for x in list.split(";") {
+        if x.trim() == want { return true }
+    }
+    false
+}
+
+priv fn is_interpreter(name: str) -> bool {
+    name == "sh" || name == "bash" || name == "dash" || name == "perl" || name.starts_with("python")
+}
+
+/// The program a command line starts, without its folder: `/opt/T/Throne -tray` to `Throne`.
+/// For a script it is the script (`python3 /usr/bin/x` to `x`); for inline code (`sh -c ..`), "".
+pub fn program_name(command: str) -> str {
+    let script = false
+    for word in command.split(" ") {
+        let w = word.trim().replace("\"", "")
+        if w.is_empty() || w == "env" || w == "exec" { continue }
+        if script && w == "-c" { return "" }
+        if w.starts_with("-") && script { continue }
+        if w.contains("=") { continue }
+        let name = base(w)
+        if !script && is_interpreter(name) {
+            script = true
+            continue
+        }
+        return name
+    }
+    ""
+}
+
+/// Whether a process in `ps` runs the same program; `.None` when the command cannot be matched.
+pub fn is_running(ps: str, command: str) -> Option<bool> {
+    let want = program_name(command)
+    if want.is_empty() { return .None }
+    for line in ps.lines() {
+        if program_name(line) == want { return .Some(true) }
+    }
+    .Some(false)
+}
+
+/// Desktop files. User files come first and override system files with the same name.
+pub fn parse_desktop(text: str, home: str, desktop: str, ps: str, packages: Packages) -> Vec<Item> {
+    let out: Vec<Item> = []
+    let seen: Set<str> = Set.new()
+    for s in sections(text) {
+        let file_name = base(s.path)
+        if !seen.insert(file_name.clone()) { continue }
+        let f: Map<str, str> = Map.new()
+        let inside = false
+        for line in s.body.lines() {
+            if line.starts_with("[") {
+                inside = line.trim() == "[Desktop Entry]"
+            } else if inside {
+                let key = before(line, "=").trim()
+                if !f.contains(key) { f.insert(key, after(line, "=").trim()) }
+            }
+        }
+        let only = f.lookup("OnlyShowIn") ?? ""
+        let not_in = f.lookup("NotShowIn") ?? ""
+        let hidden = f.lookup("Hidden") ?? ""
+        let gnome = f.lookup("X-GNOME-Autostart-enabled") ?? ""
+        let here = (only.is_empty() || list_has(only, desktop)) && !list_has(not_in, desktop)
+        let command = f.lookup("Exec") ?? ""
+        let own = !home.is_empty() && s.path.starts_with("$home/")
+        let state = if !here {
+            "not for $desktop"
+        } else {
+            match is_running(ps, command) {
+                .Some(on) => if on { "running" } else { "not running" },
+                .None => "unknown",
+            }
+        }
+        out.push(Item {
+            name: f.lookup("Name") ?? file_name.clone(),
+            kind: .Program,
+            origin: if own { .Mine } else { packages.origin(s.path) },
+            enabled: here && hidden != "true" && gnome != "false",
+            state,
+            command,
+            file: s.path.clone(),
+            about: f.lookup("Comment") ?? "",
+            off: "System Settings → Startup and Shutdown → Autostart",
+        })
+    }
+    out
+}
+
+struct CronLine { schedule: str, rest: str }
+
+/// Splits a crontab line into its schedule and the remainder.
+priv fn cron_line(line: str) -> Option<CronLine> {
+    let t = line.trim()
+    if t.is_empty() || t.starts_with("#") { return .None }
+    let fields: u64 = if t.starts_with("@") { 1 } else { 5 }
+    let schedule = ""
+    let rest = t.replace("\t", " ")
+    for _ in 0..fields {
+        let head = before(rest, " ")
+        // `PATH=/bin` and similar lines set variables.
+        if schedule.is_empty() && head.contains("=") { return .None }
+        if !schedule.is_empty() { schedule.push(" ") }
+        schedule.push(head)
+        rest = after(rest, " ").trim()
+    }
+    if rest.is_empty() { return .None }
+    .Some(CronLine { schedule, rest })
+}
+
+priv fn cron_name(command: str) -> str {
+    let note = (try command.rsplit_once(" # ")).ok().map({ move p => p.after.trim() }) ?? ""
+    if !note.is_empty() { return note }
+    for word in command.split(" ") {
+        if word.len() > 1 && word.starts_with("/") && !word.starts_with("/dev/") && !word.starts_with("/run/") { return base(word.trim()) }
+    }
+    before(command, " ")
+}
+
+/// The user's crontab arrives under the path `crontab`; system files have a user column.
+pub fn parse_cron(text: str, packages: Packages) -> Vec<Item> {
+    let out: Vec<Item> = []
+    for s in sections(text) {
+        let personal = s.path == "crontab"
+        for line in s.body.lines() {
+            let .Some(c) = cron_line(line) else { continue }
+            let command = if personal { c.rest.clone() } else { after(c.rest, " ").trim() }
+            out.push(Item {
+                name: cron_name(command),
+                kind: .Cron,
+                origin: if personal { .Mine } else { packages.origin(s.path) },
+                enabled: true,
+                state: c.schedule.clone(),
+                command,
+                file: if personal { "crontab -l" } else { s.path.clone() },
+                about: if personal { "Personal cron job" } else { "System cron job" },
+                off: if personal { "crontab -e, then delete the line" } else { "sudo nano ${s.path}" },
+            })
+        }
+    }
+    out
+}
+
+/// Lines `name|policy|status|image`; containers without a restart policy are left out.
+pub fn parse_docker(text: str) -> Vec<Item> {
+    let out: Vec<Item> = []
+    for line in text.lines() {
+        let p = line.split("|")
+        if p.len() < 4 || p[1] == "no" || p[1].is_empty() { continue }
+        let name = if p[0].starts_with("/") { p[0][1..p[0].len()].clone() } else { p[0].clone() }
+        out.push(Item {
+            name: name.clone(),
+            kind: .Docker,
+            origin: .Mine,
+            // `unless-stopped` leaves a stopped container stopped; `on-failure` ignores a reboot.
+            enabled: p[1] == "always" || (p[1] == "unless-stopped" && p[2] != "exited"),
+            state: match p[2] {
+                "running" => "running",
+                "restarting" => "restarting",
+                "exited" => "stopped",
+                other => other.clone(),
+            },
+            command: p[3].clone(),
+            file: "",
+            about: "Container, restart policy: ${p[1]}",
+            off: "docker update --restart=no $name",
+        })
+    }
+    out
+}

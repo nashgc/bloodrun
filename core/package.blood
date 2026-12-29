@@ -1,0 +1,6 @@
+/// Finds and describes autostart entries; shared by the terminal and window programs.
+Package {
+    name: "bloodrun"
+    version: "0.1.0"
+    caps: [.Env, .Process]
+}

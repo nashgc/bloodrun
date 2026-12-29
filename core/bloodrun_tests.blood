@@ -1,0 +1,104 @@
+namespace bloodrun
+
+priv fn packages() -> Packages {
+    Packages.parse(
+        "/var/lib/dpkg/info/nginx-common.list:/lib/systemd/system/nginx.service\n/var/lib/dpkg/info/cron.list:/lib/systemd/system/cron.service\n/var/lib/dpkg/info/libx:amd64.list:/usr/lib/systemd/system/x.service\n",
+        "cron\nlibx\n",
+    )
+}
+
+test "origin separates installed later from the base system" {
+    let o = packages()
+    assert o.origin("/lib/systemd/system/nginx.service") == .Mine
+    assert o.origin("/usr/lib/systemd/system/nginx.service") == .Mine
+    assert o.origin("/lib/systemd/system/cron.service") == .System
+    assert o.origin("/lib/systemd/system/x.service") == .System
+    assert o.origin("/etc/systemd/system/anydesk.service") == .Mine
+    assert o.origin("/run/systemd/system/gen.service") == .System
+}
+
+test "no package database means unknown, not mine" {
+    assert Packages.empty().origin("/usr/lib/systemd/system/sshd.service") == .Unknown
+}
+
+test "without the install list packaged files are not claimed" {
+    let o = Packages.parse("/a/nginx.list:/lib/systemd/system/nginx.service", "")
+    assert o.origin("/lib/systemd/system/nginx.service") == .Package
+}
+
+test "systemd blocks" {
+    let text = "ExecStart={ path=/usr/sbin/nginx ; argv[]=/usr/sbin/nginx -g daemon on; ; ignore_errors=no ; pid=1 }\nId=nginx.service\nDescription=Web = server\nActiveState=active\nSubState=running\nFragmentPath=/lib/systemd/system/nginx.service\n\nId=apt.timer\nActiveState=active\nSubState=waiting\nFragmentPath=/lib/systemd/system/cron.service\n"
+    let v = parse_units(text, false, packages())
+    assert v.len() == 2
+    assert v[0].name == "nginx"
+    assert v[0].origin == .Mine
+    assert v[0].about == "Web = server"
+    assert v[0].command == "/usr/sbin/nginx -g daemon on;"
+    assert v[0].state == "running"
+    assert v[1].name == "apt.timer"
+    assert v[1].kind == .Timer
+    assert v[1].state == "waiting"
+    assert v[1].origin == .System
+}
+
+test "desktop files: user overrides system, other desktops are off" {
+    let text = "@@FILE /home/u/.config/autostart/a.desktop\n[Desktop Entry]\nName=Mine\nExec=/opt/T/Throne -tray\n[Desktop Action x]\nExec=wrong\n@@FILE /etc/xdg/autostart/a.desktop\n[Desktop Entry]\nName=Shadowed\n@@FILE /etc/xdg/autostart/g.desktop\n[Desktop Entry]\nName=Gnome\nOnlyShowIn=GNOME;Unity;\nExec=g\n@@FILE /etc/xdg/autostart/h.desktop\n[Desktop Entry]\nName=Off\nHidden=true\nExec=h\n"
+    let v = parse_desktop(text, "/home/u", "KDE", "/sbin/init\n/opt/T/Throne -tray -x\n", packages())
+    assert v.len() == 3
+    assert v[0].name == "Mine"
+    assert v[0].origin == .Mine && v[0].enabled
+    assert v[0].command == "/opt/T/Throne -tray"
+    assert v[0].state == "running"
+    assert !v[1].enabled
+    assert !v[2].enabled
+}
+
+test "cron lines" {
+    let text = "@@FILE crontab\n# note\nPATH=/bin\n*/5 * * * * /a/run.sh\n@reboot /b/up.sh >> /b/log 2>&1 # nightly-job\n\n@@FILE /etc/crontab\n17 *\t* * *\troot    cd / && run-parts x\n"
+    let v = parse_cron(text, packages())
+    assert v.len() == 3
+    assert v[0].name == "run.sh"
+    assert v[0].state == "*/5 * * * *"
+    assert v[1].name == "nightly-job"
+    assert v[1].state == "@reboot"
+    assert v[2].command == "cd / && run-parts x"
+}
+
+test "docker keeps only restarting containers" {
+    let v = parse_docker("/db|unless-stopped|exited|pg:16\n/tmp|no|running|x\n\n")
+    assert v.len() == 1
+    assert v[0].name == "db"
+    assert v[0].state == "stopped"
+    assert !v[0].enabled
+    assert parse_docker("/a|always|exited|x")[0].enabled
+    assert parse_docker("/a|unless-stopped|running|x")[0].enabled
+}
+
+test "running programs are matched by program, not by interpreter" {
+    let ps = "sh -c something\n/usr/bin/python3 /usr/bin/blueman-applet\n/opt/T/Throne -tray\n"
+    assert is_running(ps, "blueman-applet") is .Some(true)
+    assert is_running(ps, "/opt/T/Throne") is .Some(true)
+    assert is_running(ps, "/usr/bin/klipper") is .Some(false)
+    assert is_running(ps, "sh -c '/usr/bin/nvidia-settings --load-config-only'") is .None
+}
+
+test "cron names skip the root folder" {
+    let v = parse_cron("@@FILE crontab\n17 * * * * cd / && run-parts --report /etc/cron.hourly\n", packages())
+    assert v[0].name == "cron.hourly"
+}
+
+priv fn sample() -> Vec<Item> {
+    let mk: fn(str, Kind, bool) -> Item = { name, kind, mine =>
+        Item { name: name.clone(), kind, origin: if mine { .Mine } else { .System }, enabled: true, state: "running", command: "/bin/$name", file: "", about: "", off: "" }
+    }
+    [mk("cron", .Service, false), mk("Throne", .Program, true), mk("\u{41F}\u{43E}\u{447}\u{442}\u{430}", .Cron, true)]
+}
+
+test "own entries come first, search ignores case" {
+    let items = sample()
+    assert select(items, Query {}) == [1, 2, 0]
+    assert select(items, Query { sort: .Name }) == [0, 1, 2]
+    assert select(items, Query { sort: .Name, desc: true }) == [2, 1, 0]
+    assert select(items, Query { text: "\u{41F}\u{41E}\u{427}" }) == [2]
+    assert select(items, Query { only_mine: true, kind: .Some(.Program) }) == [1]
+}

@@ -1,0 +1,55 @@
+/// Reads the autostart sources. Every command here only reads.
+namespace bloodrun
+
+const PROPS: str = "Id,Description,FragmentPath,SourcePath,ActiveState,SubState,ExecStart"
+
+priv fn units_script(scope: str, states: str) -> str {
+    "systemctl $scope list-unit-files --type=service,timer --state=$states --no-legend --plain | awk '{print $$1}' | grep -v '@\\.' | xargs -r systemctl $scope show -p $PROPS"
+}
+
+const DESKTOP: str = r#"for f in "${XDG_CONFIG_HOME:-$HOME/.config}"/autostart/*.desktop /etc/xdg/autostart/*.desktop; do [ -f "$f" ] && { echo "@@FILE $f"; cat "$f"; echo; }; done"#
+
+const CRON: str = r#"echo "@@FILE crontab"; crontab -l 2>/dev/null; for f in /etc/crontab /etc/cron.d/*; do [ -r "$f" ] && { echo "@@FILE $f"; cat "$f"; echo; }; done"#
+
+const DOCKER: str = r#"docker ps -aq | xargs -r docker inspect -f '{{.Name}}|{{.HostConfig.RestartPolicy.Name}}|{{.State.Status}}|{{.Config.Image}}'"#
+
+/// Prints `/PACKAGE.list:/path` for every packaged autostart file, on dpkg, rpm and pacman systems.
+const OWNERS: str = r#"want='/(usr/)?(lib|etc)/(systemd/(system|user)|xdg/autostart|cron\.d|init\.d)/|/etc/crontab$'
+if [ -s /var/lib/dpkg/status ]; then grep -HE "^($want)" /var/lib/dpkg/info/*.list
+elif command -v rpm >/dev/null; then rpm -qa --qf '[/%{=NAME}.list:%{FILENAMES}\n]' | grep -E ":($want)"
+elif command -v pacman >/dev/null; then pacman -Ql | sed 's|^\([^ ]*\) |/\1.list:|' | grep -E ":($want)"
+fi"#
+
+const INITIAL: str = r#"zcat /var/log/installer/initial-status.gz | sed -n 's/^Package: //p'"#
+
+priv fn shell(script: str) -> std.sys.Command {
+    let cmd = std.sys.command("sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "export LC_ALL=C.UTF-8; $script")
+    cmd.stderr = .Null
+    std.sys.timeout(mut cmd, 15_000_000_000)
+    cmd
+}
+
+/// Runs all readers at once and merges their results.
+pub fn collect() -> Vec<Item> needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let desktop = (std.sys.Env.var("XDG_CURRENT_DESKTOP") ?? "KDE").split(":")[0].clone()
+    let r = std.sys.run_batch([
+        shell(units_script("--system", "enabled,enabled-runtime,generated")),
+        shell(units_script("--user", "enabled,enabled-runtime")),
+        shell(DESKTOP),
+        shell(CRON),
+        shell(DOCKER),
+        shell(OWNERS),
+        shell(INITIAL),
+        shell("ps -eo args="),
+    ], 8)?
+    let packages = Packages.parse(r[5].stdout, r[6].stdout)
+    let items = parse_desktop(r[2].stdout, home, desktop, r[7].stdout, packages)
+    items.append_move(parse_units(r[0].stdout, false, packages))
+    items.append_move(parse_units(r[1].stdout, true, packages))
+    items.append_move(parse_cron(r[3].stdout, packages))
+    items.append_move(parse_docker(r[4].stdout))
+    items
+}

@@ -1,0 +1,11 @@
+/// The desktop window, `bloodrun-gui`.
+Package {
+    name: "bloodrun.window"
+    version: "0.1.0"
+    entry: "bloodrun.window.main"
+    deps: [
+        Dep { name: "bloodrun", caps: [.Env, .Process] },
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] },
+        Dep { name: "ui.tokens", source: .Blood },
+    ]
+}

@@ -1,0 +1,224 @@
+/// The terminal screen: one table over every autostart source, plus details of the selected row.
+namespace bloodrun.term
+
+@derive(Copy)
+pub enum Msg {
+    Sort { column: bloodrun.Column }
+    Pick { row: u64 }
+}
+
+pub struct Screen {
+    pub items: Vec<bloodrun.Item>,
+    pub rows: Vec<u64>,
+    pub query: bloodrun.Query,
+    pub table: tui.kit.TableState,
+    pub searching: bool = false,
+    pub view_rows: u64 = 10,
+    pub note: str = "",
+}
+
+struct Head { title: str, column: bloodrun.Column, width: tui.Sizing }
+
+priv fn heads() -> Vec<Head> {
+    [
+        Head { title: "1 Name", column: .Name, width: .fixed(30) },
+        Head { title: "2 Type", column: .Kind, width: .fixed(14) },
+        Head { title: "3 Origin", column: .Origin, width: .fixed(10) },
+        Head { title: "4 On", column: .Enabled, width: .fixed(7) },
+        Head { title: "5 Now", column: .State, width: .fixed(16) },
+        Head { title: "6 Command", column: .Command, width: .Fill },
+    ]
+}
+
+pub fn Screen.new(move items: Vec<bloodrun.Item>) -> Screen {
+    let s = Screen { items, rows: [], query: bloodrun.Query {}, table: tui.kit.TableState.new() }
+    s.refresh()
+    s
+}
+
+/// Recomputes the visible rows after the items or the query changed.
+pub fn Screen.refresh(mut s: Screen) {
+    s.rows = bloodrun.select(s.items, s.query)
+    s.table.clamp(s.rows.len(), s.view_rows)
+}
+
+pub fn Screen.sort_on(mut s: Screen, column: bloodrun.Column) {
+    if s.query.sort == column {
+        s.query.desc = !s.query.desc
+    } else {
+        s.query.sort = column
+        s.query.desc = false
+    }
+    s.refresh()
+}
+
+/// Next step of the type filter: all, then each kind, then all again.
+pub fn Screen.next_kind(mut s: Screen) {
+    let next: u64 = match s.query.kind {
+        .None => 0,
+        .Some(k) => {
+            let at: u64 = 0
+            for i in 0..bloodrun.KIND_COUNT {
+                if bloodrun.Kind.at(i) == k { at = i + 1 }
+            }
+            at
+        },
+    }
+    s.query.kind = if next < bloodrun.KIND_COUNT { .Some(bloodrun.Kind.at(next)) } else { .None }
+    s.refresh()
+}
+
+priv fn state_color(th: tui.Theme, it: bloodrun.Item) -> ui.tokens.PackedColor {
+    match it.state {
+        "running" | "waiting" | "active" => th.ok.foreground,
+        "failed" => th.danger.foreground,
+        _ => th.quiet.foreground,
+    }
+}
+
+priv fn detail(mut v: tui.View<Msg>, label: str, value: str) {
+    let th = v.theme()
+    v.row(width: .Fill, height: .fixed(1)) { mut v =>
+        v.text(label, width: .fixed(12), foreground: th.quiet.foreground)
+        v.text_untrusted(if value.is_empty() { "—" } else { value.clone() }, width: .Fill, height: .fixed(1))
+    }
+}
+
+pub fn draw(mut s: Screen, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let height = v.height().to_u64()
+    let details = height >= 18
+    let chrome: u64 = if details { 11 } else { 4 }
+    s.view_rows = if height > chrome { height - chrome } else { 1 }
+    s.table.clamp(s.rows.len(), s.view_rows)
+    v.col(tui.Box.fill()) { mut v =>
+        let kind = match s.query.kind { .Some(k) => k.label(), .None => "all" }
+        let scope = if s.query.only_mine { "mine only" } else { "all" }
+        v.text(" BloodRUN: ${s.rows.len()} of ${s.items.len()} · origin: $scope · type: $kind  ${s.note}", width: .Fill, height: .fixed(1), bold: true)
+        let cursor = if s.searching { "▏" } else { "" }
+        let hint = if s.query.text.is_empty() && !s.searching { "press /" } else { "" }
+        v.text_untrusted(" Search: ${s.query.text}$cursor$hint", width: .Fill, height: .fixed(1), foreground: if s.searching { th.accent.foreground } else { th.quiet.foreground })
+        let cols = heads()
+        v.row_keyed("head", width: .Fill, height: .fixed(1), gap: 1, background: th.raised) { mut v =>
+            for h in cols {
+                let active = s.query.sort == h.column
+                let arrow = if !active { "" } else if s.query.desc { " ↓" } else { " ↑" }
+                v.text("${h.title}$arrow", width: h.width, height: .fixed(1), bold: true, foreground: if active { th.accent.foreground } else { th.quiet.foreground })
+                v.on_click(.Sort(h.column))
+            }
+        }
+        v.col_keyed("rows", width: .Fill, height: .fixed(s.view_rows.to_u16()), clip: true) { mut v =>
+            let (first, end) = s.table.visible_bounds(s.rows.len(), s.view_rows)
+            for r in first..end {
+                let it = s.items[s.rows[r]].clone()
+                let chosen = r == s.table.selected
+                v.indexed(r) { mut v =>
+                    v.row_keyed("r", width: .Fill, height: .fixed(1), gap: 1, selected: chosen, background: if chosen { th.selected } else { th.base }) { mut v =>
+                        for h in cols {
+                            let color = match h.column {
+                                .State => state_color(th, it),
+                                .Origin => if it.origin == .Mine { th.accent.foreground } else { th.quiet.foreground },
+                                .Name => th.text.foreground,
+                                _ => th.quiet.foreground,
+                            }
+                            v.text_untrusted(it.cell(h.column), width: h.width, height: .fixed(1), foreground: color, bold: chosen)
+                        }
+                    }
+                    v.on_click(.Pick(r))
+                }
+            }
+        }
+        if details {
+            v.divider(foreground: th.border)
+            if s.table.selected < s.rows.len() {
+                let it = s.items[s.rows[s.table.selected]].clone()
+                detail(mut v, " Name", it.name)
+                detail(mut v, " About", it.about)
+                detail(mut v, " File", it.file)
+                detail(mut v, " Command", it.command)
+                detail(mut v, " Turn off", it.off)
+            } else {
+                v.text(" Nothing found", width: .Fill, height: .fixed(5))
+            }
+            v.spacer(.Fill, .fixed(1))
+        }
+        v.text(" / search  s mine/all  t type  1-6 sort  r reload  Esc reset  q quit", width: .Fill, height: .fixed(1), foreground: th.quiet.foreground)
+    }
+}
+
+pub fn update(mut s: Screen, msg: Msg) -> tui.Action {
+    match msg {
+        .Sort(c) => s.sort_on(c),
+        .Pick(r) => s.table.select(r, s.rows.len(), s.view_rows),
+    }
+    .Redraw
+}
+
+priv fn type_key(mut s: Screen, code: u32) -> tui.Action {
+    if code == terminal.KEY_ENTER {
+        s.searching = false
+    } else if code == terminal.KEY_ESCAPE {
+        s.searching = false
+        s.query.text = ""
+    } else if code == terminal.KEY_BACKSPACE {
+        let n = s.query.text.len()
+        if n > 0 {
+            let cut = s.query.text.floor_char_boundary(n - 1)
+            s.query.text = s.query.text[0..cut].clone()
+        }
+    } else if code >= 32 && code < 0xE000 && code != 127 {
+        std.text.push_scalar(mut s.query.text, code)
+    } else {
+        return .None
+    }
+    s.refresh()
+    .Redraw
+}
+
+@derive(Copy)
+pub enum Request { Act { action: tui.Action }, Reload }
+
+/// Letter commands also work in the Russian layout: each code below is the letter on the same key.
+pub fn on_event(mut s: Screen, ev: terminal.Event) -> Request {
+    match ev {
+        .Mouse { kind, .. } => {
+            let step: i64 = if kind == terminal.MOUSE_SCROLL_UP {
+                -3
+            } else if kind == terminal.MOUSE_SCROLL_DOWN {
+                3
+            } else {
+                return .Act(.None)
+            }
+            let _ = s.table.move_by(step, s.rows.len(), s.view_rows)
+            return .Act(.Redraw)
+        },
+        .Key { code, mods, kind, .. } => {
+            if kind == terminal.KEY_RELEASE { return .Act(.None) }
+            let held = mods & (terminal.MOD_CTRL | terminal.MOD_ALT)
+            let moving = code == terminal.KEY_UP || code == terminal.KEY_DOWN || code == terminal.KEY_PAGE_UP || code == terminal.KEY_PAGE_DOWN
+            if s.searching && !moving && held == 0 { return .Act(type_key(mut s, code)) }
+            if s.table.handle_key(ev, s.rows.len(), s.view_rows) { return .Act(.Redraw) }
+            if held != 0 { return .Act(.None) }
+            if code == 'q' || code == 0x439 { return .Act(.Quit) }
+            if code == 'r' || code == 0x43A { return .Reload }
+            if code == '/' || code == '.' {
+                s.searching = true
+            } else if code == 's' || code == 0x44B {
+                s.query.only_mine = !s.query.only_mine
+            } else if code == 't' || code == 0x435 {
+                s.next_kind()
+            } else if code == terminal.KEY_ESCAPE {
+                s.query.text = ""
+                s.query.kind = .None
+                s.query.only_mine = false
+            } else if code >= '1' && code <= '6' {
+                s.sort_on(heads()[(code - '1').to_u64()].column)
+            } else {
+                return .Act(.None)
+            }
+            s.refresh()
+            .Act(.Redraw)
+        },
+        _ => .Act(.None),
+    }
+}

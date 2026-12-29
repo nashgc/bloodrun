@@ -1,0 +1,42 @@
+namespace bloodrun.term
+
+priv fn sample() -> Vec<bloodrun.Item> {
+    let mk: fn(str, bloodrun.Kind, bool) -> bloodrun.Item = { name, kind, mine =>
+        bloodrun.Item { name: name.clone(), kind, origin: if mine { .Mine } else { .System }, enabled: true, state: "running", command: "/bin/$name", file: "", about: "", off: "" }
+    }
+    [mk("cron", .Service, false), mk("Throne", .Program, true), mk("\u{41F}\u{43E}\u{447}\u{442}\u{430}", .Cron, true)]
+}
+
+priv fn key(code: u32) -> terminal.Event { .Key { code, mods: 0, kind: terminal.KEY_PRESS } }
+
+test "screen: search, layout-independent keys, sort by click" {
+    let s = Screen.new(sample())
+    let app = tui.TestApp.new<Msg>(120, 30)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("3 of 3")
+    assert app.contains("3 Origin ↑")
+    assert app.contains("Throne")
+    let _ = on_event(mut s, key('/'))
+    for c in "\u{43F}\u{43E}\u{447}".chars() { let _ = on_event(mut s, key(c)) }
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("1 of 3")
+    let _ = on_event(mut s, key(terminal.KEY_BACKSPACE))
+    assert s.query.text == "\u{43F}\u{43E}"
+    let _ = on_event(mut s, key(terminal.KEY_ESCAPE))
+    assert s.rows.len() == 3
+    let _ = on_event(mut s, key(0x44B))
+    assert s.rows.len() == 2
+    assert on_event(mut s, key(0x439)) is .Act(.Quit)
+    app.draw { mut v => draw(mut s, mut v) }
+    let hit = app.click(3, 2)
+    assert hit is .Some(_)
+    if hit is .Some(i) { let _ = update(mut s, app.rt.view.msgs[i.to_u64()]) }
+    assert s.query.sort == .Name
+}
+
+test "screen: small terminal still draws rows" {
+    let s = Screen.new(sample())
+    let app = tui.TestApp.new<Msg>(60, 8)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("Throne")
+}

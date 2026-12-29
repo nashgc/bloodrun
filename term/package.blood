@@ -1,0 +1,13 @@
+/// The terminal program, `bloodrun`.
+Package {
+    name: "bloodrun.term"
+    version: "0.1.0"
+    entry: "bloodrun.term.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "bloodrun", caps: [.Env, .Process] },
+        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true },
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true },
+        Dep { name: "ui.tokens", source: .Blood },
+    ]
+}

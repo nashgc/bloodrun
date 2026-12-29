@@ -1,0 +1,308 @@
+/// The desktop window: the same entries and queries as the terminal screen, drawn with `ui`.
+namespace bloodrun.window
+
+const ROW_H: f32 = 30.0
+/// Everything in the window except the rows: header, toolbar, column titles, details, padding.
+const CHROME_H: f32 = 338.0
+
+pub enum Msg {
+    Search(str)
+    Sort(bloodrun.Column)
+    Scope(u64)
+    Kind(u64)
+    Pick(u64)
+    Move { delta: i64, view: u64 }
+    Scroll { rows: i64, view: u64 }
+    Reload
+    Reset
+    FocusSearch
+    Quit
+}
+
+pub struct State {
+    pub items: Vec<bloodrun.Item>,
+    pub rows: Vec<u64>,
+    pub query: bloodrun.Query,
+    pub selected: u64 = 0,
+    pub first: u64 = 0,
+    pub note: str = "",
+}
+
+pub fn State.new(move items: Vec<bloodrun.Item>) -> State {
+    let s = State { items, rows: [], query: bloodrun.Query {} }
+    s.refresh()
+    s
+}
+
+/// Recomputes the visible rows and returns to the top of the list.
+pub fn State.refresh(mut s: State) {
+    s.rows = bloodrun.select(s.items, s.query)
+    s.selected = 0
+    s.first = 0
+}
+
+priv fn last_first(total: u64, view: u64) -> u64 { if total > view { total - view } else { 0 } }
+
+priv fn shifted(at: u64, delta: i64, max: u64) -> u64 {
+    let to = if delta < 0 { at.saturating_sub(delta.unsigned_abs()) } else { std.u64.saturating_add(at, delta.to_u64()) }
+    std.num.min(to, max)
+}
+
+/// Moves the selection and keeps it on screen.
+pub fn State.move_by(mut s: State, delta: i64, view: u64) {
+    if s.rows.len() == 0 { return }
+    s.selected = shifted(s.selected, delta, s.rows.len() - 1)
+    if s.selected < s.first {
+        s.first = s.selected
+    } else if s.selected >= s.first + view {
+        s.first = s.selected - view + 1
+    }
+}
+
+pub fn State.scroll_by(mut s: State, rows: i64, view: u64) {
+    s.first = shifted(s.first, rows, last_first(s.rows.len(), view))
+}
+
+struct Head { title: str, column: bloodrun.Column, w: ui.Sizing }
+
+priv fn heads() -> Vec<Head> {
+    [
+        Head { title: "Name", column: .Name, w: .Fixed(250.0) },
+        Head { title: "Type", column: .Kind, w: .Fixed(105.0) },
+        Head { title: "Origin", column: .Origin, w: .Fixed(80.0) },
+        Head { title: "On", column: .Enabled, w: .Fixed(50.0) },
+        Head { title: "Now", column: .State, w: .Fixed(120.0) },
+        Head { title: "Command", column: .Command, w: .Fill },
+    ]
+}
+
+priv fn green() -> ui.Color { ui.Color.from_rgb(0x4CC38A, 1.0) }
+
+priv fn red() -> ui.Color { ui.Color.from_rgb(0xF2555A, 1.0) }
+
+priv fn cell_color(t: ui.Theme, it: bloodrun.Item, column: bloodrun.Column) -> ui.Color {
+    match column {
+        .Name => t.text,
+        .State => match it.state {
+            "running" | "waiting" | "active" => green(),
+            "failed" => red(),
+            _ => t.muted,
+        },
+        .Origin => if it.origin == .Mine { t.accent } else { t.muted },
+        _ => t.muted,
+    }
+}
+
+/// Cuts `text` with an ellipsis so it fits `width` points.
+priv fn fit(mut v: ui.View<Msg>, text: str, width: f32, font: ui.Font) -> str {
+    // One line only; the details panel shows the whole text.
+    let line = text.replace("\n", " ").replace("\t", " ")
+    if v.measure_text(line, font) <= width { return line }
+    let lo: u64 = 0
+    let hi = line.len()
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2
+        let cut = line.floor_char_boundary(mid)
+        if v.measure_text("${line[0..cut]}…", font) <= width { lo = mid } else { hi = mid - 1 }
+    }
+    let cut = line.floor_char_boundary(lo)
+    "${line[0..cut]}…"
+}
+
+priv fn detail(mut v: ui.View<Msg>, key: str, label: str, value: str, width: f32, face: u8) {
+    let t = ui.Theme.dark()
+    let font = ui.Font.sized(13.0, face)
+    let quiet = v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+    let normal = v.style(ui.Style { color: .Some(t.text), font })
+    let shown = if value.is_empty() { "—" } else { fit(mut v, value, width - 90.0, font) }
+    v.row(key, ui.Box { h: .Fixed(20.0), align: .Center }) { mut v =>
+        v.col("label", ui.Box { w: .Fixed(80.0) }) { mut v => v.text("t", label, quiet) }
+        v.text("value", shown, normal)
+    }
+}
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let width = v.width() - 40.0
+    let room = v.height() - CHROME_H
+    let view = if room < ROW_H { 1 } else { (room / ROW_H).to_u64() }
+    let total = s.rows.len()
+    let first = std.num.min(s.first, last_first(total, view))
+    let end = std.num.min(first + view, total)
+    let cols = heads()
+    let cell_font = ui.Font.sized(13.0, ui.FACE_REGULAR)
+    let name_font = ui.Font.sized(13.0, ui.FACE_MEDIUM)
+    let command_w = width - 605.0 - 60.0 - 30.0
+
+    let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(20.0) })
+    let title = v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(20.0, ui.FACE_SEMIBOLD) })
+    let quiet = v.style(ui.Style { color: .Some(t.muted), font: cell_font })
+    let card = v.style(ui.Style { radius: 10.0, bg: .Some(t.surface), border_w: 1.0, border: .Some(t.border), clip_children: true })
+    let head_row = v.style(ui.Style { pad: ui.Insets.xy(12.0, 0.0) })
+    let line = v.style(ui.Style { bg: .Some(t.border) })
+    let plain_row = v.style(ui.Style { pad: ui.Insets.xy(12.0, 0.0), hover_bg: .Some(ui.Color.over_srgb(t.surface, t.text, 0.05)) })
+    let chosen_row = v.style(ui.Style { pad: ui.Insets.xy(12.0, 0.0), bg: .Some(ui.Color.over_srgb(t.surface, t.accent, 0.28)) })
+    let panel = v.style(ui.Style { radius: 10.0, bg: .Some(t.surface), border_w: 1.0, border: .Some(t.border), pad: ui.Insets.xy(12.0, 10.0) })
+
+    let search = v.style(ui.Style { radius: 8.0, bg: .Some(t.surface), border_w: 1.0, border: .Some(t.border), pad: ui.Insets.xy(12.0, 0.0) })
+
+    v.col("root", ui.Box { h: .Fill, gap: 12.0, style: root }) { mut v =>
+        v.row("top", ui.Box { h: .Fixed(30.0), align: .Center, gap: 12.0 }) { mut v =>
+            v.text("title", "BloodRUN", title)
+            v.text("count", "$total of ${s.items.len()} entries${s.note}", quiet)
+            v.space()
+            ui.kit.button(mut v, "reload", "Reload", ui.kit.ButtonStyle { size: .Sm }, .Dark, .Reload)
+        }
+        v.row("tools", ui.Box { h: .Fixed(34.0), align: .Center, gap: 12.0 }) { mut v =>
+            v.field("search", "Search name, command or description", s.query.text, ui.FieldSpec { style: search }) { move text => Msg.Search(text) }
+            ui.kit.segments(mut v, "scope", ["All", "Mine"], if s.query.only_mine { 1 } else { 0 }, 130.0, .Dark) { i => Msg.Scope(i) }
+        }
+        let kind_at: u64 = 0
+        if s.query.kind is .Some(k) {
+            for i in 0..bloodrun.KIND_COUNT {
+                if bloodrun.Kind.at(i) == k { kind_at = i + 1 }
+            }
+        }
+        ui.kit.segments(mut v, "kind", ["All types", "Apps", "Services", "User services", "Timers", "Cron", "Docker"], kind_at, std.num.min(width, 760.0), .Dark) { i => Msg.Kind(i) }
+        v.col("table", ui.Box { h: .Fill, style: card }) { mut v =>
+            v.row("head", ui.Box { h: .Fixed(32.0), align: .Center, gap: 12.0, style: head_row }) { mut v =>
+                for h in cols {
+                    let active = s.query.sort == h.column
+                    let arrow = if !active { "" } else if s.query.desc { "  ↓" } else { "  ↑" }
+                    let st = v.style(ui.Style { color: .Some(if active { t.accent } else { t.muted }), hover_color: .Some(t.text), font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD) })
+                    v.row(h.title, ui.Box { w: h.w, h: .Fill, align: .Center }) { mut v =>
+                        v.on_click(.Sort(h.column))
+                        v.text("t", "${h.title}$arrow", st)
+                    }
+                }
+            }
+            v.rect("line", ui.Box { h: .Fixed(1.0), style: line })
+            v.row("body", ui.Box { h: .Fill }) { mut v =>
+            v.col("rows", ui.Box { h: .Fill }) { mut v =>
+                for r in first..end {
+                    let it = s.items[s.rows[r]].clone()
+                    v.row_ix(r, ui.Box { h: .Fixed(ROW_H), align: .Center, gap: 12.0, style: if r == s.selected { chosen_row } else { plain_row } }) { mut v =>
+                        v.on_click(.Pick(r))
+                        for h in cols {
+                            let font = if h.column == .Name { name_font } else { cell_font }
+                            let st = v.style(ui.Style { color: .Some(cell_color(t, it, h.column)), font })
+                            let max = match h.w { .Fixed(pt) => pt, _ => command_w }
+                            let text = fit(mut v, it.cell(h.column), max, font)
+                            v.col(h.title, ui.Box { w: h.w }) { mut v => v.text("t", text, st) }
+                        }
+                    }
+                }
+                if total == 0 {
+                    v.col("empty", ui.Box { h: .Fixed(60.0), align: .Center, justify: .Center }) { mut v =>
+                        v.text("t", "Nothing found", quiet)
+                    }
+                }
+            }
+            // Attaches to the container just closed, so it must follow "rows".
+            v.on_input_masked(ui.InputMask.of(.Wheel)) { move ev =>
+                match ev.kind {
+                    .Wheel { dy, .. } => .Send(.Scroll { rows: if dy > 0.0 { 3 } else { -3 }, view }),
+                    _ => .Pass,
+                }
+            }
+            if total > view {
+                let track = view.to_f32() * ROW_H
+                let thumb = std.num.max(24.0, track * view.to_f32() / total.to_f32())
+                let top = (track - thumb) * first.to_f32() / last_first(total, view).to_f32()
+                let bar = v.style(ui.Style { radius: 2.0, bg: .Some(t.subtle) })
+                v.col("bar", ui.Box { w: .Fixed(6.0) }) { mut v =>
+                    v.spacer("above", .Fixed(4.0), .Fixed(top))
+                    v.rect("thumb", ui.Box { w: .Fixed(4.0), h: .Fixed(thumb), style: bar })
+                }
+            }
+            }
+        }
+        v.col("details", ui.Box { h: .Fixed(122.0), style: panel }) { mut v =>
+            if s.selected < total {
+                let it = s.items[s.rows[s.selected]].clone()
+                let w = width - 24.0
+                detail(mut v, "name", "Name", it.name, w, ui.FACE_SEMIBOLD)
+                detail(mut v, "about", "About", it.about, w, ui.FACE_REGULAR)
+                detail(mut v, "file", "File", it.file, w, ui.FACE_REGULAR)
+                detail(mut v, "command", "Command", it.command, w, ui.FACE_MONO)
+                detail(mut v, "off", "Turn off", it.off, w, ui.FACE_MONO)
+            }
+        }
+    }
+    let none = ui.Mods {}
+    let page = view.to_i64()
+    v.key(.Up, none, .Move { delta: -1, view })
+    v.key(.Down, none, .Move { delta: 1, view })
+    v.key(.PageUp, none, .Move { delta: -page, view })
+    v.key(.PageDown, none, .Move { delta: page, view })
+    v.key(.Home, none, .Move { delta: -1_000_000, view })
+    v.key(.End, none, .Move { delta: 1_000_000, view })
+    v.key(.Escape, none, .Reset)
+    v.key(.F { n: 5 }, none, .Reload)
+    v.key(.Char { ch: 'f' }, ui.Mods { cmd: true }, .FocusSearch)
+    v.key(.Char { ch: 'q' }, ui.Mods { cmd: true }, .Quit)
+}
+
+/// Applies a message; `Reload` is handled by the caller, which can read the system.
+pub fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match move msg {
+        .Search(text) => {
+            s.query.text = text
+            s.refresh()
+        },
+        .Sort(column) => {
+            s.query.desc = s.query.sort == column && !s.query.desc
+            s.query.sort = column
+            s.refresh()
+        },
+        .Scope(i) => {
+            s.query.only_mine = i == 1
+            s.refresh()
+        },
+        .Kind(i) => {
+            s.query.kind = if i == 0 { .None } else { .Some(bloodrun.Kind.at(i - 1)) }
+            s.refresh()
+        },
+        .Pick(r) => { s.selected = r },
+        .Move { delta, view } => s.move_by(delta, view),
+        .Scroll { rows, view } => s.scroll_by(rows, view),
+        .Reload => {},
+        .Reset => {
+            s.query.text = ""
+            s.query.kind = .None
+            s.query.only_mine = false
+            s.refresh()
+        },
+        .FocusSearch => cmds.focus(ui.key("root").child("tools").child("search")),
+        .Quit => cmds.quit(),
+    }
+    move cmds
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } {
+        let items = try {
+            bloodrun.collect()?
+        } catch {
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("bloodrun-gui: read error: $path")
+                return 1
+            },
+        }
+        let code = ui.run("BloodRUN", 1100.0, 760.0, State.new(move items), draw) { mut s, move msg, move cmds =>
+            if msg is .Reload {
+                match try bloodrun.collect() {
+                    .Ok(fresh) => {
+                        s.items = fresh
+                        s.note = " · reloaded"
+                    },
+                    .Err(_) => { s.note = " · reload failed" },
+                }
+                s.refresh()
+            }
+            update(mut s, move msg, move cmds)
+        }
+        if code == 2 { std.sys.Stdio.eprintln("bloodrun-gui: cannot open a window; check the Vulkan driver, or use ./bloodrun in a terminal") }
+        code
+    }
+}
